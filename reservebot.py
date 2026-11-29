@@ -306,10 +306,10 @@ g_rbcl_list = {}         # 기준계좌 물타기 잔량 보유종목 {code: nam
 g_rbcl = {}              # 선택 종목 {'code': ..., 'name': ...}
 RBCL_COST_RATE = 1.002   # 매도단가 0 입력 시 평균단가 × 1.002 (세금·수수료 반영 실질 본전)
 
-# SELECTABLE_ACCOUNTS = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']  # 선택 가능 계좌 목록
-SELECTABLE_ACCOUNTS = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'worry106']  # 선택 가능 계좌 목록
-INVEST_ACCOUNTS = ['phills2', 'phills75', 'yh480825', 'mamalong']  # 선택 가능 계좌 목록
-TRADING_ACCOUNTS = ['phills13', 'phills15', 'worry106']  # 선택 가능 계좌 목록
+SELECTABLE_ACCOUNTS = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']  # 선택 가능 계좌 목록
+# SELECTABLE_ACCOUNTS = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'worry106']  # 선택 가능 계좌 목록
+INVEST_ACCOUNTS = ['phills13', 'phills15', 'worry106', 'chichipa', 'honeylong']  # 선택 가능 계좌 목록
+TRADING_ACCOUNTS = ['phills2', 'phills75', 'yh480825', 'mamalong']  # 선택 가능 계좌 목록
 
 def format_number(value):
     try:
