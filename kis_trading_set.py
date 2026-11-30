@@ -178,8 +178,7 @@ finally:
 
 if _is_business:
 
-    # nickname_list = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']
-    nickname_list = ['phills2', 'phills75', 'yh480825', 'mamalong']
+    nickname_list = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']
 
     for nick in nickname_list:
         try:
