@@ -7453,9 +7453,9 @@ def echo(update, context):
                                     with thread_conn_62n.cursor() as cur_rsv_62n:
                                         cur_rsv_62n.execute("""
                                             UPDATE "stockBalance_stock_balance"
-                                            SET reserve_price = %s, reserve_date = %s
+                                            SET reserve_price = %s, reserve_date = %s, reserve_qty = %s
                                             WHERE acct_no = %s AND code = %s
-                                        """, (ord_price_62n, ord_end_dt_62n, t_acct_no, rc_code))
+                                        """, (ord_price_62n, ord_end_dt_62n, rsvn_qty, t_acct_no, rc_code))
                                     thread_conn_62n.commit()
                                 except Exception as e:
                                     thread_conn_62n.rollback()
