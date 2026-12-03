@@ -2452,7 +2452,7 @@ def callback_get(update, context) :
     elif command == "다시계산" and "buy21" in data_selected:
         menuNum = "21"
         selected_str = ", ".join(g_selected_accounts) if g_selected_accounts else "선택 없음(현재계좌)"
-        query.edit_message_text(text="[선택계좌: " + selected_str + "]\n종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액을 입력하세요.")
+        query.edit_message_text(text="[선택계좌: " + selected_str + "]\n종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액(제안:0)을 입력하세요.")
 
     elif command == "주문정정":
         btn_buy  = InlineKeyboardButton("매수주문정정", callback_data="corr_type_02")
@@ -3106,7 +3106,7 @@ def callback_get(update, context) :
     elif command == "다시계산" and "trail71" in data_selected:
         menuNum = "71"
         selected_str = ", ".join(g_selected_accounts) if g_selected_accounts else "선택 없음(현재계좌)"
-        query.edit_message_text(text="[선택계좌: " + selected_str + "]\n종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액을 입력하세요.")
+        query.edit_message_text(text="[선택계좌: " + selected_str + "]\n종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액(제안:0)을 입력하세요.")
 
     elif command in ("손절금액", "매수금액", "단기시장") and "trail73" in data_selected:
         # 손절금액/매수금액 선택에 따라 매수량·매수금액 설정
@@ -3264,7 +3264,7 @@ def callback_get(update, context) :
     elif command == "다시계산" and "trail73" in data_selected:
         menuNum = "73"
         selected_str = ", ".join(g_selected_accounts) if g_selected_accounts else "선택 없음(현재계좌)"
-        query.edit_message_text(text="[선택계좌: " + selected_str + "]\n종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0)를 입력하세요.")
+        query.edit_message_text(text="[선택계좌: " + selected_str + "]\n종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 손절금액(제안:0)을 입력하세요.")
 
     elif command == "추적변경":
         try:
@@ -3378,7 +3378,7 @@ def callback_get(update, context) :
             stock_prefix = f"{g_trail71_company}(<code>{g_trail71_code}</code>)" if g_trail71_company else ""
             hint = f"{g_trail71_code},{g_trail71_buy_price},{g_trail71_loss_price},{g_trail71_amt_buy_amt},{g_trail71_amt_buy_amt-g_trail71_item_loss_sum}"
             query.edit_message_text(
-                text=f"[선택계좌: {selected_str}]\n{stock_prefix}, 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액을 입력하세요.\n참고: {hint}",
+                text=f"[선택계좌: {selected_str}]\n{stock_prefix}, 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액(제안:0)을 입력하세요.\n참고: {hint}",
                 parse_mode='HTML'
             )
             return
@@ -3386,10 +3386,10 @@ def callback_get(update, context) :
             "01": "매도가(현재가:0, 보유단가 기준:숫자%), 매도율(%)을 입력하세요.",
             "02": "수정할 가격 값을 입력하세요. (숫자만 입력)",
             "03": "매도가를 입력하세요. (현재가:0)",
-            "21": "종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액을 입력하세요.",
-            "71": "종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액을 입력하세요.",
+            "21": "종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액(제안:0)을 입력하세요.",
+            "71": "종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액(제안:0)을 입력하세요.",
             "72": "종목코드(종목명), 이탈가(현재가:0), 목표가(보유단가5% 또는 현재가5%:0), 최종이탈가(저가:0), 매도비율(취소:0)을 입력하세요.",
-            "73": "종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0)를 입력하세요.",
+            "73": "종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 손절금액(제안:0)을 입력하세요.",
         }
         selected_str = ", ".join(g_selected_accounts) if g_selected_accounts else "선택 없음(현재계좌)"
         prompt = prompt_texts.get(menu_num, "입력하세요.")
@@ -7671,7 +7671,7 @@ def echo(update, context):
             initMenuNum()
             parts21 = user_text.split(',', 4)
             if len(parts21) < 5 or not parts21[1].strip().isdecimal() or not parts21[2].strip().isdecimal() or not parts21[3].strip().isdecimal() or not parts21[4].strip().isdecimal():
-                context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액 미존재 또는 부적합")
+                context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액(제안:0) 미존재 또는 부적합")
             else:
                 buy_price_21 = int(stck_prpr) if parts21[1].strip() == '0' else int(parts21[1].strip())
                 buy_price_21 = round_to_valid_price(buy_price_21, get_tick_size(buy_price_21))
@@ -7680,7 +7680,9 @@ def echo(update, context):
                 loss_price_21 = int(stck_lwpr) if parts21[2].strip() == '0' else int(parts21[2].strip())
                 loss_price_21 = round_to_valid_price(loss_price_21, get_tick_size(loss_price_21))
                 input_buy_amt_21 = int(parts21[3].strip())    # 입력 매수금액
-                item_loss_sum_21 = int(parts21[4].strip())    # 입력 손절금액
+                item_loss_sum_21 = int(parts21[4].strip())    # 입력 손절금액 (0 → 제안 손절금액)
+                if item_loss_sum_21 == 0:
+                    item_loss_sum_21 = _suggest_loss
 
                 if buy_price_21 <= loss_price_21:
                     context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(" + format(buy_price_21, ',d') + ")가 이탈가(" + format(loss_price_21, ',d') + ") 이하입니다.")
@@ -7840,7 +7842,7 @@ def echo(update, context):
             initMenuNum()
             parts71 = user_text.split(',', 4)
             if len(parts71) < 5 or not parts71[1].strip().isdecimal() or not parts71[2].strip().isdecimal() or not parts71[3].strip().isdecimal() or not parts71[4].strip().isdecimal():
-                context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액 미존재 또는 부적합")
+                context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(현재가:0), 이탈가(저가:0), 매수금액, 손절금액(제안:0) 미존재 또는 부적합")
             else:
                 buy_price_71 = int(stck_prpr) if parts71[1].strip() == '0' else int(parts71[1].strip())
                 buy_price_71 = round_to_valid_price(buy_price_71, get_tick_size(buy_price_71))
@@ -7849,7 +7851,9 @@ def echo(update, context):
                 loss_price_71 = int(stck_lwpr) if parts71[2].strip() == '0' else int(parts71[2].strip())
                 loss_price_71 = round_to_valid_price(loss_price_71, get_tick_size(loss_price_71))
                 input_buy_amt_71 = int(parts71[3].strip())    # 입력 매수금액
-                item_loss_sum_71 = int(parts71[4].strip())    # 입력 손절금액
+                item_loss_sum_71 = int(parts71[4].strip())    # 입력 손절금액 (0 → 제안 손절금액)
+                if item_loss_sum_71 == 0:
+                    item_loss_sum_71 = _suggest_loss
 
                 if buy_price_71 <= loss_price_71:
                     context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(" + format(buy_price_71, ',d') + ")가 이탈가(" + format(loss_price_71, ',d') + ") 이하입니다.")
@@ -8127,25 +8131,32 @@ def echo(update, context):
                 show_account_selection_keyboard(None, sp_menu, send_new=True, chat_id=user_id, bot=context.bot)
 
         elif menuNum == '73':
-            # 입력: 종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0)
+            # 입력: 종목코드(종목명), 매수가(현재가:0), 이탈가(저가:0), 손절금액(제안:0)
             # initMenuNum() 은 미리보기 전송이 확정된 시점에만 호출 → 검증 실패 시 재입력 가능
-            parts73 = user_text.split(',', 2)
-            if len(parts73) < 2 or not parts73[1].strip().isdecimal():
-                context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(현재가:0) 미존재 또는 부적합")
+            parts73 = user_text.split(',', 3)
+            if (len(parts73) < 2 or not parts73[1].strip().isdecimal()
+                    or (len(parts73) >= 4 and parts73[3].strip() != '' and not parts73[3].strip().isdecimal())):
+                context.bot.send_message(chat_id=user_id, text="[" + company + "] 매수가(현재가:0) 또는 손절금액(제안:0) 미존재 또는 부적합")
             else:
                 buy_price_73 = int(stck_prpr) if parts73[1].strip() == '0' else int(parts73[1].strip())
                 buy_price_73 = round_to_valid_price(buy_price_73, get_tick_size(buy_price_73))
                 global g_trail73_market
                 g_trail73_market = is_market_input(parts73[1])   # 동시호가 시간대 0 입력시 시장가(수량 산정은 현재가 기준)
 
-                # 이탈가 : 미입력 또는 0 → 금일 저가, 매수금액/손절금액 : 시장비율 기반 제안값 자동 적용
+                # 이탈가 : 미입력 또는 0 → 금일 저가, 매수금액 : 시장비율 기반 제안값 자동 적용
                 if len(parts73) >= 3 and parts73[2].strip().isdecimal() and parts73[2].strip() != '0':
                     loss_price_73 = int(parts73[2].strip())
                 else:
                     loss_price_73 = int(stck_lwpr)
                 loss_price_73 = round_to_valid_price(loss_price_73, get_tick_size(loss_price_73))
                 input_buy_amt_73 = suggest_buy_amt    # 제안 매수금액
-                item_loss_sum_73 = _suggest_loss      # 제안 손절금액
+                # 손절금액 : 미입력 또는 0 → 제안 손절금액
+                if len(parts73) >= 4 and parts73[3].strip().isdecimal() and int(parts73[3].strip()) > 0:
+                    item_loss_sum_73 = int(parts73[3].strip())
+                    loss_src_73 = "입력"
+                else:
+                    item_loss_sum_73 = _suggest_loss
+                    loss_src_73 = "제안"
 
                 # 매수가-이탈가 최소 간격 (틱, 또는 매수가의 0.5% 중 큰 값) → 매수량 폭증 방지
                 min_gap_73 = max(get_tick_size(buy_price_73), int(buy_price_73 * 0.005))
@@ -8196,7 +8207,7 @@ def echo(update, context):
                         "[" + company + "(<code>" + code + "</code>)]\n"
                         "매수가: " + format(buy_price_73, ',d') + "원 | 이탈가: " + format(loss_price_73, ',d') + "원 | 손절율: " + str(loss_rate_73) + "%\n"
                         "─────────────────\n"
-                        "  손절금액 기준 (제안: " + format(item_loss_sum_73, ',d') + "원)\n"
+                        "  손절금액 기준 (" + loss_src_73 + ": " + format(item_loss_sum_73, ',d') + "원)\n"
                         "  매수금액: " + format(loss_buy_amt_73, ',d') + "원 | 매수량: " + format(loss_buy_qty_73, ',d') + "주 | 손실금액: " + format(item_loss_sum_73, ',d') + "원\n"
                         "─────────────────\n"
                         "  매수금액 기준 (제안: " + format(input_buy_amt_73, ',d') + "원)\n"
