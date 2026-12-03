@@ -11,6 +11,7 @@ import traceback
 import time
 import math
 import html
+import sys
 
 # 기본 DB 연결 정보
 conn_string = "dbname='fund_risk_mng' host='192.168.50.81' port='5432' user='postgres' password='asdf1234'"
@@ -298,9 +299,14 @@ try:
 finally:
     _conn_check.close()
 
-if _is_business:
+# 실행 구분 (스케줄 2건 등록)
+#  - 07:30 python kis_trading_set.py        : 추적준비 등록
+#  - 08:51 python kis_trading_set.py order  : 홀딩('h')/정리('e') 대상 매도주문
+ORDER_MODE = len(sys.argv) > 1 and sys.argv[1] == 'order'
 
-    nickname_list = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']
+nickname_list = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']
+
+if _is_business and not ORDER_MODE:
 
     for nick in nickname_list:
         try:
@@ -878,10 +884,12 @@ if _is_business:
             except Exception as te:
                 print(f"[{nick}] Telegram error send failed: {te}")
 
+elif _is_business and ORDER_MODE:
+
     # 홀딩('h')/정리('e') 대상 매도주문
-    #  - 추적준비 등록(07:30)은 KRX 주문접수 시작 전이고 예약주문도 마감된 시각이므로, 08:30 까지 대기 후 주문
-    #    (08:20 부터 전송되는 기존 예약주문이 매도가능수량에 먼저 반영되도록 08:30 으로 설정)
-    #  - 장 시작이 1시간 늦은 날(1월 4일, 11월 19일 수능일)은 09:30 부터, 정규장 종료(15:20, 수능일 16:20) 이후 실행시 미주문
+    #  - 08:51 스케줄 실행시 대기 없이 바로 주문 (08:30 이전에 실행한 경우만 주문접수 가능시각까지 대기)
+    #  - 장 시작이 1시간 늦은 날(1월 4일, 11월 19일 수능일)은 09:30 까지 대기 후 주문
+    #  - 정규장 종료(15:20, 수능일 16:20) 이후 실행시 미주문
     order_start = datetime.strptime(today + ('0930' if today[4:] in ('0104', '1119') else '0830'), '%Y%m%d%H%M')
     order_end = datetime.strptime(today + ('1620' if today[4:] == '1119' else '1520'), '%Y%m%d%H%M')
 
