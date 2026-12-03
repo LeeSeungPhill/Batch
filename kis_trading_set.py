@@ -9,6 +9,9 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Updater
 import traceback
 import time
+import math
+import html
+import sys
 
 # 기본 DB 연결 정보
 conn_string = "dbname='fund_risk_mng' host='192.168.50.81' port='5432' user='postgres' password='asdf1234'"
@@ -169,6 +172,126 @@ def is_business_day(check_date: datetime, conn) -> bool:
 
     return bool(result[0])
 
+# 주식주문(현금) 지정가 매도 → 주문번호 반환, 주문 거부시 예외 발생
+def order_sell_limit(access_token, app_key, app_secret, acct_no, code, qty, price):
+    headers = {"Content-Type": "application/json",
+               "authorization": f"Bearer {access_token}",
+               "appKey": app_key,
+               "appSecret": app_secret,
+               "tr_id": "TTTC0011U",            # 매도[실전투자]
+               "custtype": "P"}
+    params = {
+               "CANO": str(acct_no),
+               "ACNT_PRDT_CD": "01",
+               "PDNO": code,
+               "ORD_DVSN": "00",                # 00 지정가
+               "ORD_QTY": str(qty),
+               "ORD_UNPR": str(price),
+               "EXCG_ID_DVSN_CD": "KRX"
+    }
+    PATH = "uapi/domestic-stock/v1/trading/order-cash"
+    URL = f"{URL_BASE}/{PATH}"
+    res = requests.post(URL, data=json.dumps(params), headers=headers, verify=False, timeout=10)
+    ar = resp.APIResp(res)
+    if not ar.isOK():
+        raise Exception(f"{ar.getErrorCode()} {ar.getErrorMessage()}")
+    return ar.getBody().output['ODNO']
+
+# KRX 호가단위 기준 올림
+def ceil_to_tick(price):
+    p = math.ceil(round(price, 4))      # 부동소수점 오차로 한 호가 올라가는 것 방지
+    if p < 2000:
+        tick = 1
+    elif p < 5000:
+        tick = 5
+    elif p < 20000:
+        tick = 10
+    elif p < 50000:
+        tick = 50
+    elif p < 200000:
+        tick = 100
+    elif p < 500000:
+        tick = 500
+    else:
+        tick = 1000
+    return -(-p // tick) * tick
+
+def calc_plan_sell_price(trading_plan, purchase_price, prev_close, end_target_price, end_loss_price):
+    """
+    매매계획별 매도가 산정 → (매도가, 산정근거). 기준값이 없으면 ValueError
+      'h'(홀딩) : max(매수가 * 1.05, 전일종가 * 1.05)
+      'e'(정리) : max((최종목표가 + 최종이탈가) / 2, 전일종가 * 1.05)
+    """
+    if prev_close <= 0:
+        raise ValueError("전일종가 조회 실패")
+    if trading_plan == 'h':
+        if purchase_price <= 0:
+            raise ValueError("매수가 없음")
+        plan_price, plan_label = purchase_price * 105 / 100, "매수가+5%"
+    elif trading_plan == 'e':
+        if end_target_price <= 0 or end_loss_price <= 0:
+            raise ValueError("최종목표가/최종이탈가 미설정")
+        plan_price, plan_label = (end_target_price + end_loss_price) / 2, "최종목표가·최종이탈가 중간값"
+    else:
+        raise ValueError(f"매도 대상 아닌 매매계획({trading_plan})")
+
+    close_price = prev_close * 105 / 100
+    if plan_price >= close_price:
+        return ceil_to_tick(plan_price), plan_label
+    return ceil_to_tick(close_price), "전일종가+5%"
+
+def sell_plan_orders(nick, prev_date):
+    """trading_plan 'h'(홀딩) / 'e'(정리) 보유종목의 매도가능수량 전량 지정가 매도주문"""
+    ac = account(nick)
+    acct_no, access_token, app_key, app_secret = ac['acct_no'], ac['access_token'], ac['app_key'], ac['app_secret']
+
+    with conn.cursor() as cur_plan:
+        cur_plan.execute("""
+            SELECT code, name, trading_plan, COALESCE(end_target_price, 0), COALESCE(end_loss_price, 0)
+            FROM public."stockBalance_stock_balance"
+            WHERE acct_no = %s AND proc_yn = 'Y' AND trading_plan IN ('h', 'e')
+        """, (str(acct_no),))
+        targets = cur_plan.fetchall()
+    conn.commit()
+
+    if not targets:
+        print(f"[{nick}] 홀딩/정리 매도주문 대상 없음")
+        return
+
+    # 매수가/매도가능수량은 실시간 잔고 기준 (기존 미체결 매도주문 수량은 ord_psbl_qty 에서 제외되어 중복주문 방지)
+    b = stock_balance(access_token, app_key, app_secret, acct_no, "")
+    holdings = {row['pdno']: row for _, row in b.iterrows()}
+
+    lines = []
+    for code, name, trading_plan, end_target_price, end_loss_price in targets:
+        title = f"{'홀딩' if trading_plan == 'h' else '정리'} {html.escape(name)}[<code>{code}</code>]"
+        try:
+            h = holdings.get(code)
+            if h is None or int(h['hldg_qty']) <= 0:
+                raise ValueError("잔고 조회 결과에 보유수량 없음")
+            sell_qty = int(h['ord_psbl_qty'])
+            if sell_qty <= 0:
+                raise ValueError("매도가능수량 없음(기존 매도주문 존재)")
+
+            prev_close, _ = get_prev_day_price_info(access_token, app_key, app_secret, code, prev_date)
+            sell_price, basis = calc_plan_sell_price(
+                trading_plan, float(h['pchs_avg_pric']), prev_close, int(end_target_price), int(end_loss_price))
+
+            # 상한가 초과 가격은 주문이 거부되고, 상한가로 낮추면 지정한 기준보다 싸게 매도되므로 주문하지 않음
+            if sell_price > prev_close * 130 / 100:
+                raise ValueError(f"매도가 {sell_price:,}원({basis})이 당일 상한가 초과")
+
+            order_no = order_sell_limit(access_token, app_key, app_secret, acct_no, code, sell_qty, sell_price)
+            lines.append(f"- {title} {sell_price:,}원({basis}) {sell_qty:,}주, 전일종가 : {prev_close:,}원, 주문번호 : <code>{int(order_no)}</code>")
+        except Exception as e_ord:
+            lines.append(f"- {title} 미주문 : {html.escape(str(e_ord))}")
+        print(f"[{nick}] {lines[-1]}")
+        time.sleep(0.5)
+
+    message = f"[{today}-{nick}] 홀딩/정리 매도주문\n" + "\n".join(lines)
+    Updater(token=ac['bot_token2'], use_context=True).bot.send_message(
+        chat_id=ac['chat_id'], text=message, parse_mode='HTML')
+
 # 영업일 확인용 임시 연결 (스레드 진입 전 단일 사용)
 _conn_check = db.connect(conn_string)
 try:
@@ -176,9 +299,14 @@ try:
 finally:
     _conn_check.close()
 
-if _is_business:
+# 실행 구분 (스케줄 2건 등록)
+#  - 07:30 python kis_trading_set.py        : 추적준비 등록
+#  - 08:51 python kis_trading_set.py order  : 홀딩('h')/정리('e') 대상 매도주문
+ORDER_MODE = len(sys.argv) > 1 and sys.argv[1] == 'order'
 
-    nickname_list = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']
+nickname_list = ['phills2', 'phills75', 'yh480825', 'mamalong', 'phills13', 'phills15', 'chichipa', 'honeylong', 'worry106']
+
+if _is_business and not ORDER_MODE:
 
     for nick in nickname_list:
         try:
@@ -755,6 +883,40 @@ if _is_business:
                     )
             except Exception as te:
                 print(f"[{nick}] Telegram error send failed: {te}")
+
+elif _is_business and ORDER_MODE:
+
+    # 홀딩('h')/정리('e') 대상 매도주문
+    #  - 08:51 스케줄 실행시 대기 없이 바로 주문 (08:30 이전에 실행한 경우만 주문접수 가능시각까지 대기)
+    #  - 장 시작이 1시간 늦은 날(1월 4일, 11월 19일 수능일)은 09:30 까지 대기 후 주문
+    #  - 정규장 종료(15:20, 수능일 16:20) 이후 실행시 미주문
+    order_start = datetime.strptime(today + ('0930' if today[4:] in ('0104', '1119') else '0830'), '%Y%m%d%H%M')
+    order_end = datetime.strptime(today + ('1620' if today[4:] == '1119' else '1520'), '%Y%m%d%H%M')
+
+    wait_sec = (order_start - datetime.now()).total_seconds()
+    if wait_sec > 0:
+        print(f"홀딩/정리 매도주문 대기 : {order_start.strftime('%H:%M')} 까지")
+        conn.close()                        # 대기 중 유휴 연결 방지
+        time.sleep(wait_sec)
+        conn = db.connect(conn_string)
+
+    if datetime.now() >= order_end:
+        print("정규장 종료 이후 실행 → 홀딩/정리 매도주문 생략")
+    else:
+        plan_prev_date = get_previous_business_day(
+            (datetime.strptime(today, "%Y%m%d") - timedelta(days=1)).strftime("%Y-%m-%d"))
+        for nick in nickname_list:
+            try:
+                sell_plan_orders(nick, plan_prev_date)
+            except Exception as e:
+                conn.rollback()
+                print(f"[{nick}] 홀딩/정리 매도주문 오류: {e}\n{traceback.format_exc()}")
+                try:
+                    ac = account(nick)
+                    Updater(token=ac['bot_token2'], use_context=True).bot.send_message(
+                        chat_id=ac['chat_id'], text=f"[{today}-{nick}] 홀딩/정리 매도주문 오류 : {e}"[:4000])
+                except Exception as te:
+                    print(f"[{nick}] Telegram error send failed: {te}")
 
 # 연결 종료
 conn.close()
