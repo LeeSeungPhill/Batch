@@ -12,7 +12,7 @@ from datetime import time as dt_time
 import kis_api_resp as resp
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Updater
-from telegram_sender import send_once, get_alert_target
+from telegram_sender import send_once, get_trading_alert_target
 
 BASE_URL = "https://openapi.koreainvestment.com:9443"
 
@@ -1577,7 +1577,7 @@ def process_account(nick):
         ac = account(nick, conn_acct)
         acct_no = ac['acct_no']
         # 텔레그램 전송 대상 : fnguidePerformbot(kwphills75) 봇/채팅으로 통일 (계좌별 봇 미사용)
-        token, chat_id = get_alert_target()
+        token, chat_id = get_trading_alert_target()
         _chat_id = chat_id
 
         # Bot 인스턴스를 계좌당 1회만 생성
