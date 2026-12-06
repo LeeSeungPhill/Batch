@@ -102,7 +102,7 @@ def stock_minute_get(access_token, app_key, app_secret, code, company):
             hms = '162900'
         else:
             hms = time.strftime('%H%M%S')
-    elif stock_day == '20270102':    
+    elif stock_day == '20270104':    
         startHms = '100000'
         endHms = '153000'
         circle = 11
