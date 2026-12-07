@@ -281,6 +281,10 @@ g_trail73_short_buy_qty = 0  # 단기시장 기준 매수량
 g_hchg_code = ""    # 매도 대상 보유종목코드
 g_hchg_name = ""    # 매도 대상 보유종목명
 
+# 시장흐름별 계좌리스크(%) — 1:시장상승, 2:시장하락, 3:시장패턴
+MKTM_RISK_RATE = {"1": 5, "2": 2.5, "3": 3.5}
+MKTM_DEFAULT_ASSET = 20_000_000   # 매매금액 0 입력시 기본값
+
 # 시장관리(MKTM) → 선택 시장흐름 공유 상태
 g_mktm_level = ""   # "1":시장상승, "2":시장하락, "3":시장패턴
 
@@ -5599,7 +5603,8 @@ def callback_get(update, context) :
         selected_str = ", ".join(g_selected_accounts) if g_selected_accounts else "선택 없음(현재계좌)"
         query.edit_message_text(
             text=(f"[선택계좌: {selected_str}]\n"
-                  f"[{level_label}] 매매금액(기본20,000,000원:0)을 입력하세요.")
+                  f"[{level_label}] 계좌리스크: {MKTM_RISK_RATE.get(mktm_level)}%\n"
+                  f"매매금액(0:{format(MKTM_DEFAULT_ASSET, ',d')}원)을 입력하세요.")
         )
 
     elif data_selected.startswith('tp:'):
@@ -7165,7 +7170,7 @@ def echo(update, context):
         return
 
     if menuNum == 'MKTM':
-        # 입력: 매매금액(기본20,000,000원:0)
+        # 입력: 매매금액(0:20,000,000원)
         mktm_level = g_mktm_level
         level_label = {"1": "시장상승", "2": "시장하락", "3": "시장패턴"}.get(mktm_level, mktm_level)
         if mktm_level not in ("1", "2", "3"):
@@ -7175,11 +7180,11 @@ def echo(update, context):
 
         mktm_text = user_text.strip().replace(',', '')
         if not mktm_text.isdecimal():
-            context.bot.send_message(chat_id=user_id, text=f"[{level_label}] 매매금액(기본20,000,000원:0) 형식이 올바르지 않습니다.")
+            context.bot.send_message(chat_id=user_id, text=f"[{level_label}] 매매금액(0:{format(MKTM_DEFAULT_ASSET, ',d')}원) 형식이 올바르지 않습니다. 숫자로 입력하세요.")
             return  # menuNum 유지 → 재입력 가능
 
-        total_asset_mktm = 20_000_000 if mktm_text == '0' else int(mktm_text)
-        risk_rate_mktm = 5 if mktm_level == "1" else 2.5
+        total_asset_mktm = MKTM_DEFAULT_ASSET if int(mktm_text) == 0 else int(mktm_text)
+        risk_rate_mktm = MKTM_RISK_RATE[mktm_level]   # 시장상승 5%, 시장패턴 3.5%, 시장하락 2.5%
         today_mktm = datetime.now().strftime("%Y%m%d")
 
         initMenuNum()
