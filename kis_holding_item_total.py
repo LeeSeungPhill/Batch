@@ -10,7 +10,7 @@ from decimal import Decimal
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from telegram.ext import Updater
-from telegram_sender import send_once, get_alert_target
+from telegram_sender import send_once, get_trading_alert_target
 
 URL_BASE = "https://openapi.koreainvestment.com:9443"       # 실전서비스
 
@@ -933,7 +933,7 @@ def process_account(nick):
         app_key = ac['app_key']
         app_secret = ac['app_secret']
         # 텔레그램 전송 대상 : fnguidePerformbot(kwphills75) 봇/채팅으로 통일 (계좌별 봇 미사용)
-        token, chat_id = get_alert_target()
+        token, chat_id = get_trading_alert_target()
 
         # Bot 인스턴스를 계좌당 1회만 생성
         updater = Updater(token=token, use_context=True)

@@ -44,6 +44,25 @@ def get_alert_target():
             _alert_target = (row[0], row[1])
         return _alert_target
 
+def get_trading_alert_target():
+    """알림 전송용 통합 봇 (token, chat_id) 조회 : trading signal bot_token2 / chat_id (프로세스당 1회 조회)"""
+    global _alert_target
+    with _alert_lock:
+        if _alert_target is None:
+            conn = db.connect(conn_string, connect_timeout=5)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        'SELECT bot_token2, chat_id FROM "stockAccount_stock_account" WHERE nick_name = %s',
+                        (_ALERT_NICK,))
+                    row = cur.fetchone()
+            finally:
+                conn.close()
+            if row is None or not row[0] or not row[1]:
+                raise RuntimeError(f"알림 봇 계정({_ALERT_NICK}) 의 bot_token2/chat_id 미존재")
+            _alert_target = (row[0], row[1])
+        return _alert_target
+
 
 def _bot_id(bot):
     # 봇 토큰 '123456:ABC...' 의 앞부분이 봇 ID (네트워크 호출 없이 추출)
