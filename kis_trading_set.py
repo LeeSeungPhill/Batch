@@ -241,7 +241,7 @@ def calc_plan_sell_price(trading_plan, purchase_price, prev_close, end_target_pr
     return ceil_to_tick(close_price), "전일종가+5%"
 
 def sell_plan_orders(nick, prev_date):
-    """trading_plan 'h'(홀딩) / 'e'(정리) 보유종목의 매도가능수량 전량 지정가 매도주문"""
+    """trading_plan 'e'(정리) 보유종목의 매도가능수량 전량 지정가 매도주문"""
     ac = account(nick)
     acct_no, access_token, app_key, app_secret = ac['acct_no'], ac['access_token'], ac['app_key'], ac['app_secret']
 
@@ -249,7 +249,7 @@ def sell_plan_orders(nick, prev_date):
         cur_plan.execute("""
             SELECT code, name, trading_plan, COALESCE(end_target_price, 0), COALESCE(end_loss_price, 0)
             FROM public."stockBalance_stock_balance"
-            WHERE acct_no = %s AND proc_yn = 'Y' AND trading_plan IN ('h', 'e')
+            WHERE acct_no = %s AND proc_yn = 'Y' AND trading_plan IN ('e')
         """, (str(acct_no),))
         targets = cur_plan.fetchall()
     conn.commit()
@@ -728,18 +728,29 @@ if _is_business and not ORDER_MODE:
                     message += "\n\n[종목교체 대상]\n" + "\n".join(c['display'] for c in replace_candidates)
 
                 try:
-                    b_all = stock_balance(access_token, app_key, app_secret, acct_no, "all")
-                    u_prvs_rcdl_excc_amt = 0
-                    for _bi, _ in enumerate(b_all.index):
-                        u_prvs_rcdl_excc_amt = int(b_all['prvs_rcdl_excc_amt'][_bi])
-
-                    with conn.cursor() as cur_sbm:
-                        cur_sbm.execute(
-                            """SELECT code, COALESCE(trading_plan, 't') FROM public."stockBalance_stock_balance"
-                            WHERE acct_no = %s AND proc_yn = 'Y'""",
+                    # 트레이딩 요약 (balance_info/universe_balance_info.py 'KIS 계좌현황 > 트레이딩' 산정 기준과 동일)
+                    #  - 대상 : stockBalance_stock_balance proc_yn = 'Y', 매매계획 투자('i') 제외
+                    #  - 매입/평가/손익금액, 리스크금액(잔여) : 매매계획 '일반'(trading_plan NULL) 종목만 합산
+                    #  - 리스크금액(잔여) = Σ (지지가 - 매입단가) * 매입수량
+                    #  - 현금 = 트레이딩 총 금액(시장관리 매매금액, 없으면 2천만원) - 매입금액(일반)
+                    #  - 현금 비중/현재비율/현금전환 : base = 현금 + 트레이딩 전체(일반/홀딩/정리) 평가금액
+                    with conn.cursor() as cur_tr:
+                        cur_tr.execute(
+                            """SELECT NULLIF(trading_plan, ''), COALESCE(purchase_sum, 0), COALESCE(eval_sum, 0),
+                                      COALESCE(((sign_support_price - purchase_price) * purchase_amount)::int, 0)
+                            FROM public."stockBalance_stock_balance"
+                            WHERE acct_no = %s AND proc_yn = 'Y'
+                            AND (trading_plan <> 'i' OR trading_plan IS NULL)""",
                             (str(acct_no),)
                         )
-                        sb_tp_map = {row[0]: row[1] for row in cur_sbm.fetchall()}
+                        tr_rows = cur_tr.fetchall()
+                    normal_rows = [r for r in tr_rows if r[0] is None]
+                    normal_purchase_amt = int(sum(r[1] for r in normal_rows))
+                    normal_eval_amt = int(sum(r[2] for r in normal_rows))
+                    normal_profit_amt = normal_eval_amt - normal_purchase_amt
+                    normal_profit_rate = (normal_profit_amt / normal_purchase_amt * 100) if normal_purchase_amt != 0 else 0.0
+                    remaining_risk = int(sum(r[3] for r in normal_rows))
+                    trading_eval_amt = int(sum(r[2] for r in tr_rows))
 
                     market_ratio_v = None
                     with conn.cursor() as cur_mrv:
@@ -748,11 +759,9 @@ if _is_business and not ORDER_MODE:
                             (str(acct_no),)
                         )
                         row_mrv = cur_mrv.fetchone()
-                        if row_mrv:
+                        if row_mrv and row_mrv[0] is not None:
                             market_ratio_v = float(row_mrv[0])
 
-                    # 시장관리 정보(매매금액/리스크금액/허용종목/시장흐름) 및 진행가능 종목수/잔여리스크 금액
-                    market_mng_str = ""
                     with conn.cursor() as cur_mng:
                         cur_mng.execute(
                             """SELECT total_asset, risk_sum, risk_rate, item_number, market_level_num, aply_start_dt
@@ -762,77 +771,59 @@ if _is_business and not ORDER_MODE:
                         )
                         row_mng = cur_mng.fetchone()
 
+                    trading_total_asset = int(row_mng[0]) if row_mng and row_mng[0] else 20000000
+                    trading_cash = trading_total_asset - normal_purchase_amt
+                    trading_base = trading_cash + trading_eval_amt
+                    trading_cash_ratio = (trading_cash / trading_base * 100) if trading_base > 0 else 0.0
+                    trading_eval_ratio = (trading_eval_amt / trading_base * 100) if trading_base > 0 else 0.0
+
+                    # 시장관리 정보(시장흐름/허용종목/리스크금액)
+                    market_mng_str = f"* 매매금액: {format(trading_total_asset, ',d')}원\n"
                     if row_mng:
-                        mng_total_asset, mng_risk_sum, mng_risk_rate, mng_item_number, mng_market_level_num, mng_aply_start_dt = row_mng
-                        mng_total_asset = int(mng_total_asset or 0)
+                        _, mng_risk_sum, mng_risk_rate, mng_item_number, mng_market_level_num, mng_aply_start_dt = row_mng
                         mng_risk_sum = int(mng_risk_sum or 0)
                         mng_risk_rate = float(mng_risk_rate or 0)
                         mng_item_number = int(mng_item_number or 0)
                         mng_level_label = {"1": "시장상승", "2": "시장하락", "3": "시장패턴"}.get(str(mng_market_level_num), str(mng_market_level_num))
 
-                        # 진행가능 종목수 = 허용종목 - 진행중(trail_tp '1','2') 종목수
+                        # 진행 종목수 = 진행중(trail_tp '1','2') 종목수, 추가종목 = 허용종목 - 진행 종목수
                         with conn.cursor() as cur_prog:
                             cur_prog.execute(
-                                """SELECT DISTINCT code FROM trading_trail
+                                """SELECT COUNT(DISTINCT code) FROM trading_trail
                                 WHERE acct_no = %s AND trail_day = %s AND trail_tp IN ('1','2')""",
                                 (str(acct_no), trail_day)
                             )
-                            progressing_codes = [row[0] for row in cur_prog.fetchall()]
-                        available_item_number = mng_item_number - len(progressing_codes)
-
-                        # 잔여리스크 금액 = 리스크금액 - 손절금액(진행중 종목 합산)
-                        loss_amt_sum = 0
-                        if progressing_codes:
-                            with conn.cursor() as cur_loss:
-                                cur_loss.execute(
-                                    """SELECT COALESCE(SUM((purchase_price - end_loss_price) * purchase_amount), 0)
-                                    FROM public."stockBalance_stock_balance"
-                                    WHERE acct_no = %s AND proc_yn = 'Y' AND purchase_amount > 0 AND end_loss_price > 0
-                                    AND code = ANY(%s)""",
-                                    (str(acct_no), progressing_codes)
-                                )
-                                loss_amt_sum = int(cur_loss.fetchone()[0] or 0)
-                        remaining_risk = mng_risk_sum - loss_amt_sum
+                            progressing_cnt = int(cur_prog.fetchone()[0] or 0)
+                        available_item_number = mng_item_number - progressing_cnt
+                        available_item_number_str = f"({abs(available_item_number)})" if available_item_number < 0 else f"{available_item_number}"
 
                         mng_aply_start_dt_str = str(mng_aply_start_dt)
                         if len(mng_aply_start_dt_str) == 8:
                             mng_aply_start_dt_str = f"{mng_aply_start_dt_str[:4]}-{mng_aply_start_dt_str[4:6]}-{mng_aply_start_dt_str[6:8]}"
 
-                        # 마이너스인 경우 괄호로 표시
-                        available_item_number_str = f"({abs(available_item_number)})" if available_item_number < 0 else f"{available_item_number}"
-                        remaining_risk_str = f"({format(abs(remaining_risk), ',d')})" if remaining_risk < 0 else format(remaining_risk, ',d')
-
                         market_mng_str = (
-                            f"* {mng_level_label}({mng_aply_start_dt_str}), 매매금액: {format(mng_total_asset, ',d')}원\n"
-                            f"* 허용종목: {mng_item_number}개, "
-                            f"리스크금액: {format(mng_risk_sum, ',d')}원({mng_risk_rate:.1f}%)\n"
-                            f"* 추가종목: {available_item_number_str}개, "
-                            f"잔여리스크: {remaining_risk_str}원\n\n"
+                            f"* {mng_level_label}({mng_aply_start_dt_str}), 매매금액: {format(trading_total_asset, ',d')}원\n"
+                            f"* 허용종목: {mng_item_number}개(진행 {progressing_cnt}개), 추가종목: {available_item_number_str}개\n"
+                            f"* 리스크: {mng_risk_rate:.1f}%-{format(mng_risk_sum, ',d')}원(잔여 {format(remaining_risk, ',d')}원)\n"
                         )
 
-                    filtered_scts_evlu = sum(
-                        int(c['evlu_amt'][i])
-                        for i, _ in enumerate(c.index)
-                        if int(c['hldg_qty'][i]) > 0 and sb_tp_map.get(c['pdno'][i]) != 'i'
-                    )
-
-                    trading_cash = 20000000 - filtered_scts_evlu if (20000000 - filtered_scts_evlu) < u_prvs_rcdl_excc_amt else u_prvs_rcdl_excc_amt
-                    filtered_tot_evlu = trading_cash + filtered_scts_evlu
-
-                    mr_str = ""
-                    if market_ratio_v is not None and filtered_tot_evlu > 0:
-                        current_ratio_v = 100 - (trading_cash / filtered_tot_evlu * 100)
-                        convert_cash = int(filtered_tot_evlu * (current_ratio_v - market_ratio_v) / 100) if current_ratio_v - market_ratio_v > 0 else 0
-                        
                     message += (
                         "\n\n" + market_mng_str +
-                        f"* 총 트레이딩: {format(filtered_tot_evlu, ',d')}원, 현금: {format(trading_cash, ',d')}원\n"
-                        f"시장비율: {market_ratio_v:.0f}%({format(int(filtered_tot_evlu * market_ratio_v / 100), ',d')}원), "
-                        f"현재비율: {current_ratio_v:.1f}%({format(filtered_scts_evlu, ',d')}원)\n"
-                        f" → 트레이딩 현금전환: {format(convert_cash, ',d')}원"
+                        f"* 매입금액(일반): {format(normal_purchase_amt, ',d')}원, "
+                        f"평가금액(일반): {format(normal_eval_amt, ',d')}원\n"
+                        f"* 손익금액(일반): {format(normal_profit_amt, ',d')}원({normal_profit_rate:+.2f}%)\n"
+                        f"* 현금: {format(trading_cash, ',d')}원(비중 {trading_cash_ratio:.2f}%)"
                     )
 
-                    if replace_candidates and filtered_tot_evlu > 0:
+                    if market_ratio_v is not None:
+                        convert_cash = int(max(0, trading_eval_amt - trading_base * market_ratio_v / 100))
+                        message += (
+                            f"\n* 시장비율: {market_ratio_v:.0f}%({format(int(trading_base * market_ratio_v / 100), ',d')}원), "
+                            f"현재비율: {trading_eval_ratio:.1f}%({format(trading_eval_amt, ',d')}원)\n"
+                            f" → 트레이딩 현금전환: {format(convert_cash, ',d')}원"
+                        )
+
+                    if replace_candidates:
                         c_qty_map = {c['pdno'][i]: int(c['hldg_qty'][i]) for i, _ in enumerate(c.index)}
                         replace_sell_amt = sum(
                             int(rc['current_price']) * c_qty_map.get(rc['code'], 0)
@@ -886,7 +877,7 @@ if _is_business and not ORDER_MODE:
 
 elif _is_business and ORDER_MODE:
 
-    # 홀딩('h')/정리('e') 대상 매도주문
+    # 정리('e') 대상 매도주문
     #  - 08:51 스케줄 실행시 대기 없이 바로 주문 (08:30 이전에 실행한 경우만 주문접수 가능시각까지 대기)
     #  - 장 시작이 1시간 늦은 날(1월 4일, 11월 19일 수능일)은 09:30 까지 대기 후 주문
     #  - 정규장 종료(15:20, 수능일 16:20) 이후 실행시 미주문
@@ -895,13 +886,13 @@ elif _is_business and ORDER_MODE:
 
     wait_sec = (order_start - datetime.now()).total_seconds()
     if wait_sec > 0:
-        print(f"홀딩/정리 매도주문 대기 : {order_start.strftime('%H:%M')} 까지")
+        print(f"정리 매도주문 대기 : {order_start.strftime('%H:%M')} 까지")
         conn.close()                        # 대기 중 유휴 연결 방지
         time.sleep(wait_sec)
         conn = db.connect(conn_string)
 
     if datetime.now() >= order_end:
-        print("정규장 종료 이후 실행 → 홀딩/정리 매도주문 생략")
+        print("정규장 종료 이후 실행 → 정리 매도주문 생략")
     else:
         plan_prev_date = get_previous_business_day(
             (datetime.strptime(today, "%Y%m%d") - timedelta(days=1)).strftime("%Y-%m-%d"))
@@ -910,11 +901,11 @@ elif _is_business and ORDER_MODE:
                 sell_plan_orders(nick, plan_prev_date)
             except Exception as e:
                 conn.rollback()
-                print(f"[{nick}] 홀딩/정리 매도주문 오류: {e}\n{traceback.format_exc()}")
+                print(f"[{nick}] 정리 매도주문 오류: {e}\n{traceback.format_exc()}")
                 try:
                     ac = account(nick)
                     Updater(token=ac['bot_token2'], use_context=True).bot.send_message(
-                        chat_id=ac['chat_id'], text=f"[{today}-{nick}] 홀딩/정리 매도주문 오류 : {e}"[:4000])
+                        chat_id=ac['chat_id'], text=f"[{today}-{nick}] 정리 매도주문 오류 : {e}"[:4000])
                 except Exception as te:
                     print(f"[{nick}] Telegram error send failed: {te}")
 
