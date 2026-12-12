@@ -460,6 +460,47 @@ def cancel_open_sell_orders(access_token, app_key, app_secret, acct_no, code, na
             print(f"기존 매도주문 취소 실패: {name}[{code}] 주문번호:{o['odno']} {cc}")
     return all_ok, len(open_sell)
 
+# 장마감 동시호가 시세 (kis_trading_trail_vol_state._get_closing_auction_quote 동일)
+#  - 예상체결가·예상체결량 : 호가 API output2 / 현재가·누적거래량 : 현재가 API (KRX). 실패 항목은 0
+def get_closing_auction_quote(access_token, app_key, app_secret, code):
+    q = {"antc_cnpr": 0, "antc_vol": 0, "stck_prpr": 0, "acml_vol": 0}
+    try:
+        res = requests.get(
+            f"{URL_BASE}/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn",
+            headers={"Content-Type": "application/json", "authorization": f"Bearer {access_token}",
+                     "appKey": app_key, "appSecret": app_secret, "tr_id": "FHKST01010200", "custtype": "P"},
+            params={"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code},
+            verify=False, timeout=10
+        )
+        d = res.json()
+        if d.get('rt_cd') == '0' and d.get('output2'):
+            q["antc_cnpr"] = int(float(d['output2'].get('antc_cnpr') or 0))
+            q["antc_vol"]  = int(float(d['output2'].get('antc_vol') or 0))
+    except Exception:
+        pass
+    try:
+        res = requests.get(
+            f"{URL_BASE}/uapi/domestic-stock/v1/quotations/inquire-price",
+            headers={"Content-Type": "application/json", "authorization": f"Bearer {access_token}",
+                     "appKey": app_key, "appSecret": app_secret, "tr_id": "FHKST01010100", "custtype": "P"},
+            params={"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code},
+            verify=False, timeout=10
+        )
+        d = res.json()
+        if d.get('rt_cd') == '0' and d.get('output'):
+            q["stck_prpr"] = int(d['output'].get('stck_prpr') or 0)
+            q["acml_vol"]  = int(d['output'].get('acml_vol') or 0)
+    except Exception:
+        pass
+    return q
+
+# 전일(오늘 이전 최근 거래일) 일봉 저가·거래량 → {'low_price', 'volume'} / 없으면 None
+def get_prev_day_low_vol(access_token, app_key, app_secret, code):
+    for r in _fetch_daily_ohlcv(access_token, app_key, app_secret, code):
+        if r.get('stck_bsop_date') and r['stck_bsop_date'] < today and int(r.get('acml_vol') or 0) > 0:
+            return {'low_price': int(r['stck_lwpr']), 'volume': int(r['acml_vol'])}
+    return None
+
 # KRX 호가단위 기준 올림 (매입단가 이상 가격으로 매도하기 위함)
 def ceil_to_tick(price):
     p = int(-(-price // 1))
@@ -1027,72 +1068,53 @@ def process_account(nick):
             elif mkt == 'KOSDAQ' and kosdak_short_v == '02':
                 short_market_signal = 'D'
 
-            # trading_plan = 'h'(홀딩) / 'e'(정리) 보유종목 장중 손절 처리
-            #  - 처리시간 : 장시작 갭하락 방지 위해 09:10 ~ 15:20 (1월 4일 10:10 ~ 15:20, 11월 19일 수능일 10:10 ~ 16:20)
-            #  ① 지지가(sign_support_price) 이탈 ('h', 'e') : 기존 미체결 매도주문 전량 취소 → 보유수량 전량 최유리지정가 매도 → trading_plan = NULL
-            #  ② 매입단가(purchase_price) 이탈 ('h' 전용, ①에 해당하지 않을 때) : 당일 최초 1회만 기존 매도주문 취소 후
-            #     이탈 시점 10분봉 고가(고가 <= 매입단가이면 매입단가)로 지정가 대기 매도 → 이후 주문가 고정 (trail_signal '11' 기록으로 재주문 방지)
+            # trading_plan = 'h'(홀딩) / 'e'(정리) 보유종목 매도 처리
+            #  - 'h' 의 지지가(sign_support_price) 이탈은 매도하지 않고 아래 '08' {지지가 이탈} 신호알림만 전송
+            #  - 당일 매매추적(trading_trail) trail_tp '1','2','L' (basic_qty > 0) 종목은 kis_trading_trail_vol_state.py 가 처리 → 건너뜀
+            #  ② 기준가 이탈 : 09:10 ~ 15:20 (1월 4일 10:10 ~, 11월 19일 수능일 10:10 ~ 16:20)
+            #     - 'h' : 매입단가(purchase_price) 이탈 / 'e' : 이탈가(sign_support_price) 이탈
+            #     당일 최초 1회만 기존 매도주문 취소 후 이탈 시점 10분봉 고가(고가 <= 기준가이면 기준가)로 지정가 대기 매도
+            #     → 이후 주문가 고정 (trail_signal '11' 기록으로 재주문 방지)
+            #  ③ 동시호가 오종전저 ('h', 'e') : 15:21 ~ 15:29 (수능일 16:21 ~ 16:29), trail closing_auction_prevlow_sell 과 동일 기준
+            #     예상체결가(없으면 현재가) < 전일 저가 AND 예상 거래량(누적 + 예상체결량) > 전일 거래량 50%
+            #     → 기존 매도주문 취소 후 보유수량 전량 시장가(01) 매도 (trail_signal '12' 기록으로 재주문 방지)
             _cur_price = int(a['stck_prpr'])
             _pp_amount = int(i[6]) if i[6] is not None else 0
             _pp_price  = float(i[14]) if i[14] is not None else 0
             _support   = int(i[3]) if i[3] else 0
-            _start_hm  = '1010' if (today.endswith('0104') or today.endswith('1119')) else '0910'
-            _end_hm    = '1620' if today.endswith('1119') else '1520'
-            _in_session    = _pp_amount > 0 and _start_hm <= datetime.now().strftime('%H%M') < _end_hm
-            _support_break = i[12] in ('h', 'e') and _in_session and _support > 0 and _cur_price < _support
-            _sp_label      = '정리대상 지지가 이탈' if i[12] == 'e' else '홀딩대상 지지가 이탈 손절'
+            # ② 기준가 : 'h' 매입단가 / 'e' 이탈가(지지가)
+            if i[12] == 'e':
+                _brk_price, _brk_name, _brk_label, _brk_key = _support, '이탈가', '정리대상 이탈가 이탈', 'support_break_e'
+            else:
+                _brk_price, _brk_name, _brk_label, _brk_key = _pp_price, '매입단가', '매입단가 이탈 손절', 'purchase_break'
+            _now_hm    = datetime.now().strftime('%H%M')
+            _is_csat   = today.endswith('1119')
+            _start_hm  = '1010' if (today.endswith('0104') or _is_csat) else '0910'
+            _end_hm    = '1620' if _is_csat else '1520'
+            _auc_start, _auc_end = ('1621', '1630') if _is_csat else ('1521', '1530')
+            _in_session = _pp_amount > 0 and _start_hm <= _now_hm < _end_hm
+            _in_auction = _pp_amount > 0 and _auc_start <= _now_hm < _auc_end
 
-            if _support_break:
+            # 당일 매매추적 중인 종목 여부 (조회 실패 시 중복 주문 방지를 위해 추적 중으로 간주)
+            _trail_owned = False
+            if i[12] in ('h', 'e') and (_in_session or _in_auction):
                 try:
-                    _cancel_ok, _cancel_cnt = cancel_open_sell_orders(access_token, app_key, app_secret, acct_no, i[0], i[1])
-                    if not _cancel_ok:
-                        try:
-                            send_once(bot, chat_id,
-                                      f"[{_sp_label}-{i[1]}[<code>{i[0]}</code>]] 기존 매도주문 취소 실패로 매도주문 미처리",
-                                      'holding_item', dedup_key=f"{i[0]}:support_break_{i[12]}:cancel_fail",
-                                      parse_mode='HTML')
-                        except Exception as te:
-                            print(f"텔레그램 발송 실패: {te}")
-                    else:
-                        if _cancel_cnt:
-                            time.sleep(0.5)
-                        # 매도 최유리지정가는 매수1호가에 체결되므로, 매수1호가가 이탈가보다 높을 때만 최유리지정가(03, 주문단가 0)
-                        # 그렇지 않으면 이탈가(호가단위 올림)로 지정가(00) 매도
-                        try:
-                            _bid1 = int(float(inquire_asking_price(access_token, app_key, app_secret, i[0])['bidp1']))
-                        except Exception as _be:
-                            _bid1 = 0
-                            print(f"매수1호가 조회 실패 → 이탈가 지정가로 처리: {i[1]}[{i[0]}] {_be}")
-                        if _bid1 > _support:
-                            _ord_dvsn, _ord_price, _price_label = "03", 0, "최유리지정가"
-                        else:
-                            _ord_dvsn, _ord_price = "00", ceil_to_tick(_support)
-                            _price_label = f"이탈가 지정가 {_ord_price:,}원"
-                        c = order_cash(False, access_token, app_key, app_secret, str(acct_no), i[0], _ord_dvsn, str(_pp_amount), str(_ord_price))
-                        if c and c.get('ODNO'):
-                            with conn.cursor() as cur_tp:
-                                cur_tp.execute("""
-                                    UPDATE "stockBalance_stock_balance" SET trading_plan = NULL
-                                    WHERE acct_no = %s AND code = %s AND proc_yn = 'Y'
-                                """, (str(acct_no), i[0]))
-                            conn.commit()
-                            print(f"{_sp_label} 매도주문 완료: {i[1]}[{i[0]}] {_pp_amount}주 {_price_label}")
-                            try:
-                                send_once(
-                                    bot, chat_id,
-                                    (f"[{_sp_label} 매도주문-{i[1]}[<code>{i[0]}</code>]] 현재가 : {_cur_price:,}원, "
-                                     f"지지가 : {_support:,}원, 매입단가 : {int(_pp_price):,}원, 매수1호가 : {_bid1:,}원, 매도가 : {_price_label}, 매도량 : {_pp_amount:,}주, "
-                                     f"기존주문취소 : {_cancel_cnt}건, 주문번호 : <code>{int(c['ODNO'])}</code>"),
-                                    'holding_item', dedup_key=f"{i[0]}:support_break_{i[12]}:sell_order",
-                                    parse_mode='HTML')
-                            except Exception as te:
-                                print(f"텔레그램 발송 실패: {te}")
-                        else:
-                            print(f"{_sp_label} 매도주문 실패: {i[1]}[{i[0]}] {c}")
-                except Exception as _spe:
-                    print(f"{_sp_label} 매도주문 에러: {i[1]}[{i[0]}] {_spe}")
+                    with conn.cursor() as cur_tt:
+                        cur_tt.execute("""
+                            SELECT 1 FROM public.trading_trail
+                            WHERE acct_no = %s AND code = %s AND trail_day = %s
+                              AND trail_tp IN ('1', '2', 'L') AND COALESCE(basic_qty, 0) > 0
+                            LIMIT 1
+                        """, (str(acct_no), i[0], today))
+                        _trail_owned = cur_tt.fetchone() is not None
+                except Exception as _tte:
+                    conn.rollback()
+                    _trail_owned = True
+                    print(f"매매추적 조회 에러 → 매도 미처리: {i[1]}[{i[0]}] {_tte}")
+                if _trail_owned:
+                    print(f"매매추적(trail_tp 1/2/L) 대상 → kis_trading_trail_vol_state 처리, 매도 건너뜀: {i[1]}[{i[0]}]")
 
-            elif i[12] == 'h' and _in_session and _pp_price > 0 and _cur_price < _pp_price:
+            if i[12] in ('h', 'e') and _in_session and not _trail_owned and _brk_price > 0 and _cur_price < _brk_price:
                 try:
                     with conn.cursor() as cur_ts:
                         cur_ts.execute("""
@@ -1101,7 +1123,7 @@ def process_account(nick):
                         """, (str(acct_no), i[0], today))
                         _pp_ordered = cur_ts.fetchone() is not None
 
-                    # 당일 매입단가 이탈 주문을 이미 낸 경우 : 처음 주문가 고정 (취소/재주문 하지 않음)
+                    # 당일 기준가 이탈 주문을 이미 낸 경우 : 처음 주문가 고정 (취소/재주문 하지 않음)
                     if not _pp_ordered:
                         # 이탈 시점 10분봉(현재 10분 구간)의 고가 = 1분봉 stck_hgpr 최대값
                         _now_dt = datetime.now()
@@ -1114,16 +1136,16 @@ def process_account(nick):
                         if not _c10_highs:
                             raise ValueError("10분봉 고가 조회 실패")
                         _sell_price = max(_c10_highs)
-                        # 10분봉 고가가 매입단가 이하이면 매입단가(호가단위 올림)로 매도
-                        if _sell_price <= _pp_price:
-                            _sell_price = ceil_to_tick(_pp_price)
+                        # 10분봉 고가가 기준가(매입단가/이탈가) 이하이면 기준가(호가단위 올림)로 매도
+                        if _sell_price <= _brk_price:
+                            _sell_price = ceil_to_tick(_brk_price)
 
                         _cancel_ok, _cancel_cnt = cancel_open_sell_orders(access_token, app_key, app_secret, acct_no, i[0], i[1])
                         if not _cancel_ok:
                             try:
                                 send_once(bot, chat_id,
-                                          f"[매입단가 이탈 손절-{i[1]}[<code>{i[0]}</code>]] 기존 매도주문 취소 실패로 매도주문 미처리",
-                                          'holding_item', dedup_key=f"{i[0]}:purchase_break:cancel_fail",
+                                          f"[{_brk_label}-{i[1]}[<code>{i[0]}</code>]] 기존 매도주문 취소 실패로 매도주문 미처리",
+                                          'holding_item', dedup_key=f"{i[0]}:{_brk_key}:cancel_fail",
                                           parse_mode='HTML')
                             except Exception as te:
                                 print(f"텔레그램 발송 실패: {te}")
@@ -1132,7 +1154,7 @@ def process_account(nick):
                                 time.sleep(0.5)
                             c = order_cash(False, access_token, app_key, app_secret, str(acct_no), i[0], "00", str(_pp_amount), str(_sell_price))
                             if c and c.get('ODNO'):
-                                _pp_sig_name = format(int(_pp_price), ',d') + "원 {매입단가 이탈}"
+                                _pp_sig_name = format(int(_brk_price), ',d') + "원 {" + _brk_name + " 이탈}"
                                 _pp_rec = [today, cur_time, '11', _pp_sig_name, i[0], i[1], _cur_price, int(a['stck_hgpr']), int(a['stck_lwpr']),
                                            int(a['acml_vol']), a['prdy_vrss_vol_rate'], datetime.now(), _pp_amount, _pp_amount * _sell_price]
                                 with conn.cursor() as cur_ts:
@@ -1145,21 +1167,90 @@ def process_account(nick):
                                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                                     """, [acct_no] + _pp_rec)
                                 conn.commit()
-                                print(f"매입단가 이탈 손절 매도주문 완료: {i[1]}[{i[0]}] {_pp_amount}주 @ {_sell_price}")
+                                print(f"{_brk_label} 매도주문 완료: {i[1]}[{i[0]}] {_pp_amount}주 @ {_sell_price}")
                                 try:
                                     send_once(
                                         bot, chat_id,
-                                        (f"[매입단가 이탈 손절 매도주문-{i[1]}[<code>{i[0]}</code>]] 현재가 : {_cur_price:,}원, "
-                                         f"매입단가 : {int(_pp_price):,}원, 매도가 : {_sell_price:,}원, 매도량 : {_pp_amount:,}주, "
+                                        (f"[{_brk_label} 매도주문-{i[1]}[<code>{i[0]}</code>]] 현재가 : {_cur_price:,}원, "
+                                         f"{_brk_name} : {int(_brk_price):,}원, 매입단가 : {int(_pp_price):,}원, 매도가 : {_sell_price:,}원, 매도량 : {_pp_amount:,}주, "
                                          f"기존주문취소 : {_cancel_cnt}건, 주문번호 : <code>{int(c['ODNO'])}</code>"),
-                                        'holding_item', dedup_key=f"{i[0]}:purchase_break:sell_order",
+                                        'holding_item', dedup_key=f"{i[0]}:{_brk_key}:sell_order",
                                         parse_mode='HTML')
                                 except Exception as te:
                                     print(f"텔레그램 발송 실패: {te}")
                             else:
-                                print(f"매입단가 이탈 손절 매도주문 실패: {i[1]}[{i[0]}] {c}")
+                                print(f"{_brk_label} 매도주문 실패: {i[1]}[{i[0]}] {c}")
                 except Exception as _ppe:
-                    print(f"매입단가 이탈 손절 매도주문 에러: {i[1]}[{i[0]}] {_ppe}")
+                    print(f"{_brk_label} 매도주문 에러: {i[1]}[{i[0]}] {_ppe}")
+
+            elif i[12] in ('h', 'e') and _in_auction and not _trail_owned:
+                _auc_label = '정리대상' if i[12] == 'e' else '홀딩대상'
+                try:
+                    with conn.cursor() as cur_ts:
+                        cur_ts.execute("""
+                            SELECT 1 FROM trail_signal
+                            WHERE acct = %s AND code = %s AND trail_day = %s AND trail_signal_code = '12'
+                        """, (str(acct_no), i[0], today))
+                        _auc_ordered = cur_ts.fetchone() is not None
+
+                    if not _auc_ordered:
+                        _prev = get_prev_day_low_vol(access_token, app_key, app_secret, i[0])
+                        if not _prev or not _prev['low_price']:
+                            print(f"{_auc_label} 동시호가 오종전저 - 전일 일봉 없음 → 건너뜀: {i[1]}[{i[0]}]")
+                        else:
+                            _prev_low, _prev_vol = _prev['low_price'], _prev['volume']
+                            _q = get_closing_auction_quote(access_token, app_key, app_secret, i[0])
+                            _close_est = _q['antc_cnpr'] if _q['antc_cnpr'] > 0 else _q['stck_prpr']
+                            _vol_est   = _q['acml_vol'] + _q['antc_vol']
+                            _src       = '예상체결가' if _q['antc_cnpr'] > 0 else '현재가'
+                            if _close_est <= 0:
+                                print(f"{_auc_label} 동시호가 오종전저 - 예상체결가·현재가 조회 실패 → 다음 실행 시 재시도: {i[1]}[{i[0]}]")
+                            elif _close_est < _prev_low and _vol_est > int(_prev_vol / 2):
+                                _cancel_ok, _cancel_cnt = cancel_open_sell_orders(access_token, app_key, app_secret, acct_no, i[0], i[1])
+                                if not _cancel_ok:
+                                    try:
+                                        send_once(bot, chat_id,
+                                                  f"[{_auc_label} 동시호가 오종전저-{i[1]}[<code>{i[0]}</code>]] 기존 매도주문 취소 실패로 매도주문 미처리",
+                                                  'holding_item', dedup_key=f"{i[0]}:closing_prevlow:cancel_fail",
+                                                  parse_mode='HTML')
+                                    except Exception as te:
+                                        print(f"텔레그램 발송 실패: {te}")
+                                else:
+                                    if _cancel_cnt:
+                                        time.sleep(0.5)
+                                    c = order_cash(False, access_token, app_key, app_secret, str(acct_no), i[0], "01", str(_pp_amount), "0")
+                                    if c and c.get('ODNO'):
+                                        _auc_sig_name = format(_prev_low, ',d') + "원 {오종전저}"
+                                        _auc_rec = [today, cur_time, '12', _auc_sig_name, i[0], i[1], _close_est, int(a['stck_hgpr']), int(a['stck_lwpr']),
+                                                    _vol_est, a['prdy_vrss_vol_rate'], datetime.now(), _pp_amount, _pp_amount * _close_est]
+                                        with conn.cursor() as cur_ts:
+                                            cur_ts.execute("""
+                                                INSERT INTO trail_signal(acct, trail_day, trail_time, trail_signal_code, trail_signal_name, code, name, current_price, high_price, low_price, volumn, volumn_rate, cdate, sell_plan_qty, sell_plan_amt)
+                                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                            """, [str(acct_no)] + _auc_rec)
+                                            cur_ts.execute("""
+                                                INSERT INTO trail_signal_hist(acct, trail_day, trail_time, trail_signal_code, trail_signal_name, code, name, current_price, high_price, low_price, volumn, volumn_rate, cdate, sell_plan_qty, sell_plan_amt)
+                                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                            """, [acct_no] + _auc_rec)
+                                        conn.commit()
+                                        print(f"{_auc_label} 동시호가 오종전저 시장가 매도주문 완료: {i[1]}[{i[0]}] {_pp_amount}주")
+                                        try:
+                                            _rate = round((_close_est / _pp_price - 1) * 100, 2) if _pp_price > 0 else 0
+                                            send_once(
+                                                bot, chat_id,
+                                                (f"[{_auc_label} 동시호가 오종전저 시장가 매도주문-{i[1]}[<code>{i[0]}</code>]] "
+                                                 f"{_src} : {_close_est:,}원 < 전일저가 : {_prev_low:,}원, "
+                                                 f"예상거래량 : {_vol_est:,}주 > 전일거래량 50% : {int(_prev_vol / 2):,}주, "
+                                                 f"매입단가 : {int(_pp_price):,}원, 매도량 : {_pp_amount:,}주, 수익률 : {_rate:+.2f}%, "
+                                                 f"기존주문취소 : {_cancel_cnt}건, 주문번호 : <code>{int(c['ODNO'])}</code>"),
+                                                'holding_item', dedup_key=f"{i[0]}:closing_prevlow:sell_order",
+                                                parse_mode='HTML')
+                                        except Exception as te:
+                                            print(f"텔레그램 발송 실패: {te}")
+                                    else:
+                                        print(f"{_auc_label} 동시호가 오종전저 매도주문 실패: {i[1]}[{i[0]}] {c}")
+                except Exception as _ace:
+                    print(f"{_auc_label} 동시호가 오종전저 매도 에러: {i[1]}[{i[0]}] {_ace}")
 
             signals = []
 

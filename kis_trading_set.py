@@ -558,7 +558,12 @@ if _is_business and not ORDER_MODE:
                             if trail_tp in ('L', 'P') and sig_resist > 0 and sig_resist > float(target_price or 0):
                                 print(f"[{nick}] {code} target_price({target_price}) → 신호 목표가({sig_resist})로 대체")
                                 target_price = sig_resist
-                            if trail_tp in ('L', 'P') and sig_support > 0 and (float(stop_price or 0) == 0 or sig_support < float(stop_price or 0)):
+                            if trail_tp in ('1', 'L') and sig_support > 0:
+                                # 일반('1')/장기('L') 추적은 이탈가(stop_price)를 항상 지지가(sign_support_price)로 설정 (전일저가 보정보다 우선)
+                                if float(stop_price or 0) != sig_support:
+                                    print(f"[{nick}] {code} stop_price({stop_price}) → 지지가({sig_support})로 설정")
+                                stop_price = sig_support
+                            elif trail_tp == 'P' and sig_support > 0 and (float(stop_price or 0) == 0 or sig_support < float(stop_price or 0)):
                                 print(f"[{nick}] {code} stop_price({stop_price}) → 신호 이탈가({sig_support})로 대체")
                                 stop_price = sig_support
                             if trail_tp in ('L', 'P') and sig_exit > 0 and (float(exit_price or 0) == 0 or sig_exit < float(exit_price or 0)):
