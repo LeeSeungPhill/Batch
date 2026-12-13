@@ -1144,19 +1144,20 @@ def volume_rate_chk(current_time, vol_ratio, trade_date=""):
         if 1000 <= int(current_time) <= 1020:
             if vol_ratio >= 20:
                 is_volume_satisfied = True
-        # 2. 10:21 ~ 10:30 사이: 25% 이상
+        # 2. 10:21 ~ 10:30 사이: 30% 이상
         elif 1021 <= int(current_time) <= 1030:
-            if vol_ratio >= 25:
+            if vol_ratio >= 30:
                 is_volume_satisfied = True
-        # 3. 11:00 이전 거래량이 전일 대비 50% 이상
-        elif int(current_time) < 1100 and vol_ratio >= 50:
-            is_volume_satisfied = True
-        # 4. 장마감 전 30분: 25% 이상 (1119→16:00~16:30 / 0104→15:00~15:30)
+        # 3. 10:31 ~ 10:59 사이: 거래량이 전일 대비 50% 이상 (미만이면 불충족)
+        elif int(current_time) < 1100:
+            if vol_ratio >= 50:
+                is_volume_satisfied = True
+        # 4. 장마감 전 30분: 30% 이상 (1119→16:00~16:30 / 0104→15:00~15:30)
         elif late_close and 1600 <= int(current_time) <= 1630:
-            if vol_ratio >= 25:
+            if vol_ratio >= 30:
                 is_volume_satisfied = True
         elif not late_close and 1500 <= int(current_time) <= 1530:
-            if vol_ratio >= 25:
+            if vol_ratio >= 30:
                 is_volume_satisfied = True
         else:
             is_volume_satisfied = True
@@ -1166,16 +1167,17 @@ def volume_rate_chk(current_time, vol_ratio, trade_date=""):
         if 900 <= int(current_time) <= 920:
             if vol_ratio >= 20:
                 is_volume_satisfied = True
-        # 2. 09:21 ~ 09:30 사이: 25% 이상
+        # 2. 09:21 ~ 09:30 사이: 30% 이상
         elif 921 <= int(current_time) <= 930:
-            if vol_ratio >= 25:
+            if vol_ratio >= 30:
                 is_volume_satisfied = True
-        # 3. 10:00 이전 거래량이 전일 대비 50% 이상 (최우선 특이 케이스)
-        elif int(current_time) < 1000 and vol_ratio >= 50:
-            is_volume_satisfied = True
-        # 4. 15:00 ~ 15:30 사이: 25% 이상
+        # 3. 09:31 ~ 09:59 사이: 거래량이 전일 대비 50% 이상 (미만이면 불충족)
+        elif int(current_time) < 1000:
+            if vol_ratio >= 50:
+                is_volume_satisfied = True
+        # 4. 15:00 ~ 15:30 사이: 30% 이상
         elif 1500 <= int(current_time) <= 1530:
-            if vol_ratio >= 25:
+            if vol_ratio >= 30:
                 is_volume_satisfied = True
         else:
             is_volume_satisfied = True
@@ -1419,7 +1421,7 @@ def get_kis_1min_from_datetime(
             return None
 
         def _l_order_plan(close_price, breach_price):
-            """이탈 매도 주문 방식 (plan_current_sell): 실시간 현재가 지정가 (미체결 시 reorder_pending_auto_sells 2분 재주문)
+            """이탈 매도 주문 방식 (plan_current_sell): 실시간 현재가 지정가 (미체결 시 reorder_pending_auto_sells 5분 재주문)
             반환: (주문구분, 주문가, 설명)"""
             return plan_current_sell(stock_code, close_price, breach_price, access_token, app_key, app_secret)
 
@@ -2658,14 +2660,44 @@ def cancel_nxt_pending_orders(nick, ac, bot, chat_id):
     except Exception as e:
         print(f"[{nick}] NXT 미체결 주문 전량 취소 처리 오류: {e}")
 
-TENMIN_SELL_REORDER_SEC = 180   # 자동 매도 미체결 재주문 간격 3분 (backtest_sell_reorder.py 재실행: 2~3분 권장)
-REORDER_PENDING_SELLS = True    # 자동 매도 미체결 3분 재주문
+TENMIN_SELL_REORDER_SEC = 300   # 자동 매도 미체결 재주문 간격 5분 (backtest_sell_reorder.py 재실행: 5)
+REORDER_PENDING_SELLS = True    # 자동 매도 미체결 5분 재주문
+
+REORDER_PRICE_MODE = "PREV5_HIGH"   # 재주문가: "PREV5_HIGH" 직전 완성 5분봉 고가(해당 종목 시장 단기하락일은 현재가) / "CURRENT" 항상 현재가
+REORDER_BAR_MIN = 5                # 재주문가 기준 봉 주기(분)
+REORDER_NOTIFY_ONLY = True         # True: 미체결 재주문(시장 단기하락일 현재가 / 그 외 직전 5분봉 고가) 모두 주문하지 않고 알림 메시지만 전송
+REORDER_NOTICE_RESEND_MIN = 10     # 알림만 전송 시 동일 주문 재알림 간격(분)
+
+def get_prev_bar_high(stock_code: str, access_token: str, app_key: str, app_secret: str,
+                      bar_min: int = REORDER_BAR_MIN) -> int:
+    """현재 시각 기준 직전 완성 N분봉 고가 (1분봉 1회 조회). 조회 실패·해당 구간 봉 없음 시 0"""
+    now = datetime.now()
+    try:
+        _day = now.strftime("%Y%m%d")
+        df = get_kis_1min_dailychart(stock_code, _day, now.strftime("%H%M%S"),
+                                     access_token, app_key, app_secret, verbose=False)
+        if df is None or df.empty:
+            return 0
+        df = df[df["일자"] == _day]
+        if df.empty:
+            return 0
+        bar_dt = pd.to_datetime(df["일자"] + df["시간"].str.replace(":", ""), format="%Y%m%d%H%M")
+        cur_start = now.replace(minute=(now.minute // bar_min) * bar_min, second=0, microsecond=0)
+        prev_start = cur_start - timedelta(minutes=bar_min)
+        bars = df[(bar_dt >= prev_start) & (bar_dt < cur_start)]
+        if bars.empty:
+            return 0
+        return int(bars["고가"].astype(int).max())
+    except Exception as e:
+        print(f"직전 {bar_min}분봉 고가 조회 오류({stock_code}): {e}")
+        return 0
 
 def reorder_pending_auto_sells(nick, ac, bot, chat_id, conn, reorder_sec=TENMIN_SELL_REORDER_SEC):
     """
     이 스크립트 자동 매도주문(trade_result '[AUTO] ...' — trail_tp '1','2' 조건 D/A/B/C·이탈 매도, trail_tp 'L' 전 경로) 미체결 재주문
     (표식 도입 전 기록된 '수익완료'/'안전마진' 도 포함, reservebot 수동 매도는 표식이 없어 제외)
-    주문시각(order_tmd) 이후 reorder_sec 경과 + 잔량(rmn_qty) 존재 시 → 기존 주문 취소 후 현재가 지정가 재주문
+    주문시각(order_tmd) 이후 reorder_sec 경과 + 잔량(rmn_qty) 존재 시 → 기존 주문 취소 후 재주문
+    (재주문가 = REORDER_PRICE_MODE: 시장 단기하락일 현재가 / 그 외 직전 완성 5분봉 고가 — REORDER_NOTIFY_ONLY 이면 주문 없이 알림만)
     (재주문 후 order_no·order_tmd 갱신 → 다시 reorder_sec 경과 시 반복, 15:20 이후는 cleanup_pending_sell_orders 가 정리)
     """
     acct_no      = ac['acct_no']
@@ -2692,6 +2724,7 @@ def reorder_pending_auto_sells(nick, ac, bot, chat_id, conn, reorder_sec=TENMIN_
         return
 
     now = datetime.now()
+    _mkt_trend = _get_mkt_trend_real(acct_no, conn) if rows and REORDER_PRICE_MODE == "PREV5_HIGH" else None
     for stock_code, stock_name, trail_day, trail_dtm, order_no, order_tmd, basic_price in rows:
         try:
             ord_dt = datetime.strptime(today + str(order_tmd).zfill(6)[:6], "%Y%m%d%H%M%S")
@@ -2721,6 +2754,35 @@ def reorder_pending_auto_sells(nick, ac, bot, chat_id, conn, reorder_sec=TENMIN_
                     print(f"[{nick}] {stock_name}({stock_code}) 재주문 현재가 조회 실패 → 다음 실행 시 재시도")
                     continue
 
+                # 재주문가: 해당 종목 시장이 단기하락일이면 현재가, 그 외 직전 완성 5분봉 고가 (조회 실패·봉 없음 시 현재가)
+                order_price, price_label = current_price, "현재가"
+                if REORDER_PRICE_MODE == "PREV5_HIGH":
+                    _mkt_down = False
+                    if _mkt_trend:
+                        _mkt_nm = _get_stock_market_type(stock_code, access_token, app_key, app_secret)
+                        _mkt_down = _mkt_trend.get('kospi_short' if _mkt_nm == 'KOSPI' else 'kosdak_short', '') == '02'
+                    if _mkt_down:
+                        price_label = "현재가(시장 단기하락)"
+                    else:
+                        _prev_high = get_prev_bar_high(stock_code, access_token, app_key, app_secret)
+                        if _prev_high > 0:
+                            order_price, price_label = get_valid_sell_price(_prev_high), f"직전 {REORDER_BAR_MIN}분봉 고가"
+                        else:
+                            price_label = f"현재가(직전 {REORDER_BAR_MIN}분봉 고가 조회 불가)"
+
+                if REORDER_NOTIFY_ONLY:
+                    # 알림만: 기존 주문 유지(취소·재주문·DB 갱신 없음), 동일 주문은 REORDER_NOTICE_RESEND_MIN 분마다 재알림
+                    msg = (f"-{nick}- {stock_name}[<code>{stock_code}</code>] {reorder_sec // 60}분 경과 매도 미체결 잔량({rmn_qty}주)"
+                           f" 주문가 {old_price:,}원 / 재주문가 {price_label} {order_price:,}원 / 현재가 {current_price:,}원"
+                           f" → 재주문 대상 (알림만, 주문 미실행)")
+                    print(msg)
+                    try:
+                        send_once(bot, chat_id, msg, 'trail_vol_state', resend_minutes=REORDER_NOTICE_RESEND_MIN,
+                                  dedup_key=f"{stock_code}:{odno}:reorder_notice", parse_mode='HTML')
+                    except Exception as te:
+                        print(f"텔레그램 발송 실패: {te}")
+                    continue
+
                 # ── 1. 기존 매도주문 취소 ──
                 cancel_result = order_cancel_revice(access_token, app_key, app_secret, acct_no, "02", odno, "0", "0", excg_id)
                 if cancel_result is None or cancel_result.get('ODNO', '') == '':
@@ -2729,12 +2791,12 @@ def reorder_pending_auto_sells(nick, ac, bot, chat_id, conn, reorder_sec=TENMIN_
                     continue
                 time.sleep(0.5)
 
-                # ── 2. 현재가 지정가 재주문 ──
-                sell_result = order_cash(False, access_token, app_key, app_secret, acct_no, stock_code, "00", str(rmn_qty), str(current_price))
+                # ── 2. 재주문가 지정가 재주문 ──
+                sell_result = order_cash(False, access_token, app_key, app_secret, acct_no, stock_code, "00", str(rmn_qty), str(order_price))
                 new_order_no = sell_result.get('ODNO', '') if sell_result is not None else ''
                 if not new_order_no:
                     msg = (f"-{nick}- {stock_name}[<code>{stock_code}</code>] 미체결 잔량({rmn_qty}주) 취소 후"
-                           f" 현재가({current_price:,}원) 재매도 실패")
+                           f" {price_label}({order_price:,}원) 재매도 실패(현재가 {current_price:,}원)")
                     print(msg)
                     try:
                         send_once(bot, chat_id, msg, 'trail_vol_state', resend_minutes=10, dedup_key=f"{stock_code}:reorder_fail", parse_mode='HTML')
@@ -2743,9 +2805,9 @@ def reorder_pending_auto_sells(nick, ac, bot, chat_id, conn, reorder_sec=TENMIN_
                     continue
 
                 _proc_min   = datetime.now().strftime('%H%M%S')
-                _trail_rate = round((current_price / basic_price - 1) * 100, 2) if basic_price > 0 else 0
+                _trail_rate = round((order_price / basic_price - 1) * 100, 2) if basic_price > 0 else 0
                 msg = (f"-{nick}- {stock_name}[<code>{stock_code}</code>] {reorder_sec // 60}분 미체결 잔량({rmn_qty}주)"
-                       f" {old_price:,}원 → 현재가({current_price:,}원) 재매도 (신규주문:<code>{new_order_no}</code>)")
+                       f" {old_price:,}원 → {price_label}({order_price:,}원) 재매도 (현재가 {current_price:,}원, 신규주문:<code>{new_order_no}</code>)")
                 print(msg)
                 try:
                     send_once(bot, chat_id, msg, 'trail_vol_state', resend_minutes=10, dedup_key=f"{stock_code}:{new_order_no}:reorder", parse_mode='HTML')
@@ -2767,8 +2829,8 @@ def reorder_pending_auto_sells(nick, ac, bot, chat_id, conn, reorder_sec=TENMIN_
                         WHERE acct_no   = %s AND code      = %s
                           AND trail_day = %s AND trail_dtm = %s
                           AND trail_tp IN ('3', '4')
-                    """, (new_order_no, current_price, _proc_min, current_price, _trail_rate,
-                          current_price * rmn_qty, _proc_min, datetime.now(),
+                    """, (new_order_no, order_price, _proc_min, order_price, _trail_rate,
+                          order_price * rmn_qty, _proc_min, datetime.now(),
                           acct_no, stock_code, trail_day, trail_dtm))
                     conn.commit()
                     cur_upd.close()
@@ -3320,7 +3382,7 @@ def process_account(nick):
             # 수능일인 경우, 16:20~16:22 미체결 매도주문 정리 (종목별 처리와 별개로 수행)
             if '1620' <= _now_hhmm < '1623':
                 cleanup_pending_sell_orders(nick, ac, bot, chat_id, conn_acct)
-            # 10:10~16:20 10분봉 조건(D/A/B/C) 매도 미체결 2분 경과 시 현재가 재주문
+            # 10:10~16:20 10분봉 조건(D/A/B/C) 매도 미체결 5분 경과 시 이전 5분봉 고가 재주문
             if REORDER_PENDING_SELLS and '1010' <= _now_hhmm < '1620':
                 reorder_pending_auto_sells(nick, ac, bot, chat_id, conn_acct)
         else:
@@ -3330,7 +3392,7 @@ def process_account(nick):
             # 15:20~15:22 미체결 매도주문 정리 (종목별 처리와 별개로 수행)
             if '1520' <= _now_hhmm < '1523':
                 cleanup_pending_sell_orders(nick, ac, bot, chat_id, conn_acct)
-            # 09:10~15:20 10분봉 조건(D/A/B/C) 매도 미체결 2분 경과 시 현재가 재주문
+            # 09:10~15:20 10분봉 조건(D/A/B/C) 매도 미체결 5분 경과 시 이전 5분봉 고가 재주문
             if REORDER_PENDING_SELLS and '0910' <= _now_hhmm < '1520':
                 reorder_pending_auto_sells(nick, ac, bot, chat_id, conn_acct)
 
