@@ -837,26 +837,11 @@ def plan_tenmin_sell(stock_code: str, floor_price: int, close_price: int,
     gap = (cur_price / floor_price - 1) * 100 if floor_price > 0 else 0
     return cur_price, f"{src} 지정가:{cur_price:,}(하한 {floor_price:,} 대비 {gap:+.2f}%)"
 
-AUTO_SELL_TAG = "[AUTO] "   # 이 스크립트 자동 매도 표식 (trade_result) → 미체결 재주문 대상 식별, 수동 매도(reservebot)와 구분
+AUTO_SELL_TAG = "[AUTO] "   # 이 스크립트 자동 매도 표식 (trade_result) — 수동 매도(reservebot)와 구분
 
 def _auto_tag(trade_result) -> str:
     s = str(trade_result) if trade_result is not None else ""
     return s if s.startswith(AUTO_SELL_TAG) else AUTO_SELL_TAG + s
-
-def _ovtm_session(day: str):
-    """시간외단일가 체결 구간 (첫 체결, 마지막 체결) — 16:10~18:00 10분 단위, 수능일 1시간 순연"""
-    base = datetime.strptime(day, "%Y%m%d")
-    if day.endswith("1119"):
-        return base.replace(hour=17, minute=10), base.replace(hour=19, minute=0)
-    return base.replace(hour=16, minute=10), base.replace(hour=18, minute=0)
-
-def next_ovtm_auction(dt: datetime) -> datetime:
-    """dt 이후 첫 시간외단일가 체결 시각 (10분 단위), 세션 종료 후면 None"""
-    first, last = _ovtm_session(dt.strftime("%Y%m%d"))
-    if dt < first:
-        return first
-    nxt = dt.replace(minute=(dt.minute // 10) * 10, second=0, microsecond=0) + timedelta(minutes=10)
-    return nxt if nxt <= last else None
 
 _stock_market_cache_lock = threading.Lock()
 _stock_market_cache: dict = {}
@@ -1394,137 +1379,6 @@ def get_kis_1min_from_datetime(
     return signals
 
 
-TENMIN_SELL_REORDER_SEC = 180   # 주문 후 최소 경과 시간 (kis_trading_trail_vol_state.py 와 동일 3분)
-REORDER_PENDING_SELLS = True    # 자동 매도 미체결 체결회차 경과 후 재주문
-OVTM_RESULT_DELAY_SEC = 60      # 단일가 체결 후 체결내역 반영 대기
-
-def reorder_pending_auto_sells(nick, ac, bot, chat_id, conn):
-    """
-    이 스크립트 자동 매도주문(trade_result '[AUTO] ...' — trail_tp '1','2' 조건 D/A/B/C·상한가 절반 매도) 시간외단일가 미체결 재주문
-    (표식 도입 전 기록된 '수익완료'/'안전마진' 도 포함, reservebot 수동 매도는 표식이 없어 제외)
-    단일가는 10분 단위 일괄 체결 → 주문 후 첫 단일가 체결(+1분 반영)이 지났고 2분 이상 경과 + 잔량 존재 시
-    기존 주문 취소 후 현재가(직전 단일가) 지정가 재주문 (재주문 후 order_tmd 갱신 → 다음 체결 회차 이후 반복)
-    체결 회차 사이 재주문은 동일 가격 반복·시간우선순위 손실만 있으므로 하지 않음
-    """
-    acct_no      = ac['acct_no']
-    access_token = ac['access_token']
-    app_key      = ac['app_key']
-    app_secret   = ac['app_secret']
-
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT code, name, trail_day, trail_dtm, order_no, order_tmd, COALESCE(basic_price, 0)
-            FROM public.trading_trail_nxt
-            WHERE acct_no = %s
-              AND trail_day = %s
-              AND trail_tp IN ('3', '4')
-              AND (trade_result LIKE %s OR trade_result IN ('수익완료', '안전마진'))
-              AND order_no IS NOT NULL
-              AND COALESCE(order_tmd, '') <> ''
-        """, (acct_no, today, AUTO_SELL_TAG.strip() + '%'))
-        rows = cur.fetchall()
-        cur.close()
-    except Exception as e:
-        print(f"[{nick}] 미체결 재주문 DB 조회 오류: {e}")
-        return
-
-    now = datetime.now()
-    for stock_code, stock_name, trail_day, trail_dtm, order_no, order_tmd, basic_price in rows:
-        try:
-            ord_dt = datetime.strptime(today + str(order_tmd).zfill(6)[:6], "%Y%m%d%H%M%S")
-            auction_dt = next_ovtm_auction(ord_dt)
-            if auction_dt is None:
-                continue                                    # 마지막 체결 회차 이후 주문 → 재주문 불가
-            if (now - ord_dt).total_seconds() < TENMIN_SELL_REORDER_SEC:
-                continue
-            if (now - auction_dt).total_seconds() < OVTM_RESULT_DELAY_SEC:
-                continue                                    # 주문 후 단일가 체결 회차가 아직 지나지 않음
-            if next_ovtm_auction(now) is None:
-                continue                                    # 남은 체결 회차 없음
-
-            output1 = get_my_complete(access_token, app_key, app_secret, acct_no, stock_code, str(order_no))
-            if not output1:
-                continue
-            df = pd.DataFrame(output1)
-
-            for i in df.index:
-                sll_buy_name = str(df.loc[i, 'sll_buy_dvsn_cd_name']) if 'sll_buy_dvsn_cd_name' in df.columns else ''
-                rmn_qty      = int(df.loc[i, 'rmn_qty'])               if 'rmn_qty'              in df.columns else 0
-                cncl_yn      = str(df.loc[i, 'cncl_yn'])               if 'cncl_yn'              in df.columns else ''
-                odno         = str(df.loc[i, 'odno'])                  if 'odno'                 in df.columns else str(order_no)
-                old_price    = int(float(df.loc[i, 'ord_unpr']))       if 'ord_unpr'             in df.columns else 0
-
-                if sll_buy_name.startswith(('매도정정', '매도취소')):
-                    continue
-                if rmn_qty <= 0 or cncl_yn == 'Y':
-                    continue
-
-                current_price = get_valid_sell_price(_get_ovtm_price(stock_code, access_token, app_key, app_secret))
-                if current_price <= 0:
-                    print(f"[{nick}] {stock_name}({stock_code}) 재주문 현재가 조회 실패 → 다음 실행 시 재시도")
-                    continue
-
-                # ── 1. 기존 매도주문 취소 ──
-                cancel_result = order_cancel_revice(access_token, app_key, app_secret, acct_no, "02", odno, "0", "0")
-                if cancel_result is None or cancel_result.get('ODNO', '') == '':
-                    print(f"[{nick}] {stock_name}({stock_code}) 미체결 재주문 - 취소 실패(주문번호:{odno}, 잔량:{rmn_qty}주)")
-                    continue
-                time.sleep(0.5)
-
-                # ── 2. 현재가(직전 단일가) 지정가 재주문 ──
-                sell_result = order_cash(False, access_token, app_key, app_secret, acct_no, stock_code, str(rmn_qty), str(current_price))
-                new_order_no = sell_result.get('ODNO', '') if sell_result is not None else ''
-                if not new_order_no:
-                    msg = (f"-{nick}- {stock_name}[<code>{stock_code}</code>] 시간외 미체결 잔량({rmn_qty}주) 취소 후"
-                           f" 현재가({current_price:,}원) 재매도 실패")
-                    print(msg)
-                    try:
-                        send_once(bot, chat_id, msg, 'trail_vol_state_nxt', resend_minutes=10, dedup_key=f"{stock_code}:reorder_fail", parse_mode='HTML')
-                    except Exception as te:
-                        print(f"텔레그램 발송 실패: {te}")
-                    continue
-
-                _proc_min   = datetime.now().strftime('%H%M%S')
-                _trail_rate = round((current_price / basic_price - 1) * 100, 2) if basic_price > 0 else 0
-                msg = (f"-{nick}- {stock_name}[<code>{stock_code}</code>] 시간외 {auction_dt.strftime('%H:%M')} 단일가 미체결 잔량({rmn_qty}주)"
-                       f" {old_price:,}원 → 현재가({current_price:,}원) 재매도 (신규주문:<code>{new_order_no}</code>)")
-                print(msg)
-                try:
-                    send_once(bot, chat_id, msg, 'trail_vol_state_nxt', resend_minutes=10, dedup_key=f"{stock_code}:{new_order_no}:reorder", parse_mode='HTML')
-                except Exception as te:
-                    print(f"텔레그램 발송 실패: {te}")
-
-                try:
-                    cur_upd = conn.cursor()
-                    cur_upd.execute("""
-                        UPDATE public.trading_trail_nxt
-                        SET order_no    = %s
-                          , order_price = %s
-                          , order_tmd   = %s
-                          , trail_price = %s
-                          , trail_rate  = %s
-                          , trail_amt   = %s
-                          , proc_min    = %s
-                          , mod_dt      = %s
-                        WHERE acct_no   = %s AND code      = %s
-                          AND trail_day = %s AND trail_dtm = %s
-                          AND trail_tp IN ('3', '4')
-                    """, (new_order_no, current_price, _proc_min, current_price, _trail_rate,
-                          current_price * rmn_qty, _proc_min, datetime.now(),
-                          acct_no, stock_code, trail_day, trail_dtm))
-                    conn.commit()
-                    cur_upd.close()
-                except Exception as de:
-                    conn.rollback()
-                    print(f"[{nick}] {stock_code} 재주문 order_no 갱신 오류: {de}")
-
-            time.sleep(0.3)
-
-        except Exception as e:
-            print(f"[{nick}] {stock_name}({stock_code}) 미체결 재주문 오류: {e}")
-
-
 def process_stock(stock_info, nick, ac, bot, chat_id):
     """종목별 독립 DB 연결로 병렬 처리"""
     conn_stock = db.connect(conn_string)
@@ -1695,10 +1549,6 @@ def process_account(nick):
                     continue
                 _filtered_two00.append(stock_info)
             result_two00 = _filtered_two00
-
-        # 10분봉 조건(D/A/B/C) 시간외단일가 매도 미체결 → 체결 회차 경과 후 현재가 재주문 (종목별 처리와 별개로 수행)
-        if REORDER_PENDING_SELLS:
-            reorder_pending_auto_sells(nick, ac, bot, chat_id, conn_acct)
 
         if result_two00:
             # 일봉 데이터 사전 조회 (캐시 워밍업 - 순차 처리로 rate limit 방지)

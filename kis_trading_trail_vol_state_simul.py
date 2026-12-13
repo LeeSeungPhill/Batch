@@ -287,7 +287,11 @@ def get_kis_1min_full_day(stock_code, trade_date, start_time, access_token, app_
     df_all["dt"] = pd.to_datetime(
         df_all["일자"] + df_all["시간"].str.replace(":", ""), format="%Y%m%d%H%M"
     )
-    return df_all.drop_duplicates("dt").sort_values("dt").reset_index(drop=True)
+    df_all = df_all.drop_duplicates("dt").sort_values("dt").reset_index(drop=True)
+    # 누적거래량: API output1.acml_vol 은 조회 시점(과거일은 당일 최종) 누적값이 전 행에 동일하게 들어가
+    # 장중 시점 재현이 불가 → 일자별 분봉 거래량 누적합으로 해당 분봉 시점 누적거래량 재계산
+    df_all["누적거래량"] = df_all["거래량"].astype(int).groupby(df_all["일자"]).cumsum()
+    return df_all
 
 
 # ─────────────────────────────────────────
@@ -612,6 +616,8 @@ def _calc_peak_trough_trend(highs: list, closes: list, lows: list, dates: list) 
 def get_stock_trend(stock_code: str, trade_date: str, access_token: str, app_key: str, app_secret: str) -> dict | None:
     """종목의 현재 추세(Uptrend/Downtrend/Sideways) 조회 (지그재그 고점/저점 기준, simul_server.py 동일 로직)."""
     daily = get_kis_daily_chart_full(stock_code, trade_date, access_token, app_key, app_secret)
+    # 당일(trade_date) 확정 일봉 제외 — 장중 판단에 당일 고가/저가가 미리 반영되는 미래 데이터 참조 방지
+    daily = [d for d in (daily or []) if d["date"] < trade_date]
     if not daily:
         return None
     dates  = [d["date"]        for d in daily]
