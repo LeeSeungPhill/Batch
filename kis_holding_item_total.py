@@ -359,7 +359,7 @@ def inquire_period_profit_loss(access_token, app_key, app_secret, code, strt_dt,
         if hasattr(body, 'output1'):
             return body.output1
         else:
-            print("기간별손익일별합산조회 응답이 없습니다.")
+            print(f"기간별손익일별합산조회 응답이 없습니다. [{acct_no}][{code}] rt_cd={getattr(body, 'rt_cd', '')} msg_cd={getattr(body, 'msg_cd', '')} msg1={getattr(body, 'msg1', '')}")
             return []
     except Exception as e:
         print("기간별손익일별합산조회 중 오류 발생:", e)
@@ -834,7 +834,8 @@ def order_complete_proc(access_token, app_key, app_secret, acct_no, conn, balanc
     cur400 = conn.cursor()
     cur400.execute("""
         SELECT
-            order_no, org_order_no, total_complete_qty, remain_qty
+            order_no, org_order_no, total_complete_qty, remain_qty,
+            order_type, COALESCE(profit_loss_amt, 0), COALESCE(paid_tax, 0), COALESCE(paid_fee, 0)
         FROM "stockOrderComplete_stock_order_complete"
         WHERE acct_no = %s
         AND order_dt = %s
@@ -842,8 +843,10 @@ def order_complete_proc(access_token, app_key, app_secret, acct_no, conn, balanc
     result_400 = cur400.fetchall()
     cur400.close()
 
+    # value : (체결수량, 잔여수량, 주문유형, 실현손익, 세금, 수수료)
     order_commplete_map = {
-        (str(acct_no), today_str, str(int(row[0])), str(int(row[1])) if row[1] != "" else ""): (int(row[2]), int(row[3]))
+        (str(acct_no), today_str, str(int(row[0])), str(int(row[1])) if row[1] != "" else ""):
+            (int(row[2]), int(row[3]), str(row[4] or ''), int(row[5]), int(row[6]), int(row[7]))
         for row in result_400
     }
 
@@ -926,8 +929,31 @@ def order_complete_proc(access_token, app_key, app_secret, acct_no, conn, balanc
                     conn.commit()
 
         else:
-            old_complete_qty, old_remain_qty = order_commplete_map[key2]
-            if new_complete_qty != int(old_complete_qty) or new_remain_qty != int(old_remain_qty):
+            old_complete_qty, old_remain_qty, old_order_type, old_pfls_amt, old_paid_tax, old_paid_fee = order_commplete_map[key2]
+
+            # 최초 저장 시 기간별손익 조회 실패(타임아웃/무응답)로 매도 체결행의 손익·세금·수수료가 0으로 저장된 경우
+            # 체결수량 변동이 없어도 손익 조회 성공 시 재보정 (전량매도 종목은 hold_price 도 재계산)
+            _pnl_missing = (new_complete_qty > 0 and '매도' in old_order_type
+                            and old_pfls_amt == 0 and old_paid_tax == 0 and old_paid_fee == 0)
+            _pnl_fixable = _pnl_missing and (int(item['pfls_amt']) != 0 or int(item['paid_tax']) != 0 or int(item['paid_fee']) != 0)
+            _qty_changed = new_complete_qty != int(old_complete_qty) or new_remain_qty != int(old_remain_qty)
+
+            if _pnl_fixable and not _qty_changed and not (float(item['보유단가']) > 0 and int(item['보유수량']) > 0) and item['원주문번호'] == "":
+                _fix_hold_price = round((int(item['체결금액']) - int(item['pfls_amt']) - int(item['paid_tax']) - int(item['paid_fee'])) / new_complete_qty)
+                cur600.execute("""
+                    UPDATE "stockOrderComplete_stock_order_complete"
+                    SET hold_price = %s, profit_loss_rate = %s, profit_loss_amt = %s,
+                        paid_tax = %s, paid_fee = %s, last_chg_date = now()
+                    WHERE acct_no = %s AND order_dt = %s AND order_no = %s
+                """, (
+                    _fix_hold_price, Decimal(item['pfls_rate']), int(item['pfls_amt']),
+                    int(item['paid_tax']), int(item['paid_fee']),
+                    acct_no, item['주문일자'], str(int(item['주문번호']))
+                ))
+                conn.commit()
+                print(f"[{acct_no}] {item['종목명']} 주문번호:{int(item['주문번호'])} 손익 재보정 (hold_price:{_fix_hold_price}, 손익:{int(item['pfls_amt'])})")
+
+            elif _qty_changed or _pnl_fixable:
 
                 if float(item['보유단가']) > 0 and int(item['보유수량']) > 0:
                     cur600.execute("""
